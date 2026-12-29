@@ -1,16 +1,20 @@
 package main
 
 import (
+	"database/sql"
+	"encoding/json"
 	"log"
 	"net/http"
-	"encoding/json"
+	"strconv"
+
+	_ "modernc.org/sqlite"
 )
 
 type User struct {
-	Username string `json:"username"`
-	Money float64 `json:"money"`
-	ID int64 `json:"id"`
-	DiscordID string `json:"discord_id"`
+	ID int64 `json:"id" db:"id"`
+	Username string `json:"username" db:"username"`
+	Money float64 `json:"money" db:"money"`
+	DiscordID string `json:"discord_id" db:"discord_id"`
 }
 
 var users = map[int64]User{
@@ -21,6 +25,34 @@ var users = map[int64]User{
 var discordIDToUserID = map[string]int64{
 	"123456789012345678": 321,
 	"987654321098765432": 123,
+}
+
+var db *sql.DB
+
+func userGetHandler(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	if r.Method != http.MethodGet {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	idstr := r.URL.Query().Get("ID")
+	log.Print(idstr);
+
+	ID, err := strconv.ParseInt(idstr, 10, 0)
+	if err != nil {
+		http.Error(w, "Bad request", http.StatusBadRequest)
+		return
+	}
+
+	user, exists := users[ID]
+	if !exists {
+		http.Error(w, "User not found", http.StatusNotFound)
+		return
+	}
+
+	w.WriteHeader(http.StatusOK)
+	json.NewEncoder(w).Encode(&user)
 }
 
 func userSpawnHandler(w http.ResponseWriter, r *http.Request) {
@@ -122,10 +154,33 @@ func moneyHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func main() {
+	var err error
+	db, err = sql.Open("sqlite", "./turrnut.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)")
+
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer db.Close()
+
+	_, err = db.Exec(`
+		CREATE TABLE IF NOT EXISTS users (
+			id INTEGER PRIMARY KEY,
+			username TEXT NOT NULL,
+			money REAL NOT NULL DEFAULT 0.0,
+			discord_id TEXT NOT NULL UNIQUE
+		);
+	`)
+	
+	if err != nil {
+		log.Fatal(err)
+	}
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("/pay", payUserHandler)
 	mux.HandleFunc("/money", moneyHandler)
 	mux.HandleFunc("/register", userSpawnHandler)
+	mux.HandleFunc("/users", userGetHandler)
+
 	log.Println("Hello, World!")
 	if err := http.ListenAndServe(":8080", mux); err != nil {
 		log.Fatal(err)

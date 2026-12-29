@@ -10,7 +10,10 @@
 NS_ASSUME_NONNULL_BEGIN
 
 @interface TurrnutBankingViewController : UIViewController
+@property (nonatomic, assign) IBOutlet UILabel *username;
+@property (nonatomic, assign) IBOutlet UILabel *cash;
 
+- (IBAction)getInfo:(id)sender;
 @end
 
 NS_ASSUME_NONNULL_END

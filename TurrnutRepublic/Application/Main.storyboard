@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <document type="com.apple.InterfaceBuilder3.CocoaTouch.Storyboard.XIB" version="3.0" toolsVersion="25509" targetRuntime="iOS.CocoaTouch" propertyAccessControl="none" useAutolayout="YES" useTraitCollections="YES" useSafeAreas="YES" colorMatched="YES" initialViewController="1AS-hr-nMi">
-    <device id="retina5_5" orientation="portrait" appearance="light"/>
+    <device id="retina6_12" orientation="portrait" appearance="light"/>
     <dependencies>
         <deployment identifier="iOS"/>
         <plugIn identifier="com.apple.InterfaceBuilder.IBCocoaTouchPlugin" version="25507"/>
@@ -9,12 +9,29 @@
         <capability name="documents saved in the Xcode 8 format" minToolsVersion="8.0"/>
     </dependencies>
     <scenes>
+        <!--Banking-->
+        <scene sceneID="YfT-ev-sxs">
+            <objects>
+                <viewController id="DTA-Yb-waA" customClass="TurrnutBankingViewController" sceneMemberID="viewController">
+                    <view key="view" contentMode="scaleToFill" id="zae-Oc-NvF">
+                        <rect key="frame" x="0.0" y="0.0" width="393" height="852"/>
+                        <autoresizingMask key="autoresizingMask" widthSizable="YES" heightSizable="YES"/>
+                        <viewLayoutGuide key="safeArea" id="N6Q-p9-5Eq"/>
+                        <color key="backgroundColor" systemColor="systemBackgroundColor"/>
+                    </view>
+                    <tabBarItem key="tabBarItem" title="Banking" image="dollarsign" catalog="system" id="DA2-5n-B6B"/>
+                    <simulatedTabBarMetrics key="simulatedBottomBarMetrics"/>
+                </viewController>
+                <placeholder placeholderIdentifier="IBFirstResponder" id="vTs-2z-Kmf" userLabel="First Responder" customClass="UIResponder" sceneMemberID="firstResponder"/>
+            </objects>
+            <point key="canvasLocation" x="126" y="768"/>
+        </scene>
         <!--Second-->
         <scene sceneID="fey-le-8gJ">
             <objects>
                 <viewController id="4WH-Cm-s4b" sceneMemberID="viewController">
                     <view key="view" contentMode="scaleToFill" id="zfO-lF-knU">
-                        <rect key="frame" x="0.0" y="0.0" width="414" height="736"/>
+                        <rect key="frame" x="0.0" y="0.0" width="393" height="852"/>
                         <autoresizingMask key="autoresizingMask" widthSizable="YES" heightSizable="YES"/>
                         <viewLayoutGuide key="safeArea" id="eBE-xu-Jda"/>
                         <color key="backgroundColor" systemColor="systemBackgroundColor"/>
@@ -23,14 +40,14 @@
                 </viewController>
                 <placeholder placeholderIdentifier="IBFirstResponder" id="9Wq-pf-K1l" userLabel="First Responder" customClass="UIResponder" sceneMemberID="firstResponder"/>
             </objects>
-            <point key="canvasLocation" x="222" y="768"/>
+            <point key="canvasLocation" x="-790" y="768"/>
         </scene>
         <!--Home-->
         <scene sceneID="Ccc-hK-u51">
             <objects>
                 <viewController id="mCU-1A-Cxc" sceneMemberID="viewController">
                     <view key="view" contentMode="scaleToFill" id="6ty-mR-BDW">
-                        <rect key="frame" x="0.0" y="0.0" width="414" height="736"/>
+                        <rect key="frame" x="0.0" y="0.0" width="393" height="852"/>
                         <autoresizingMask key="autoresizingMask" widthSizable="YES" heightSizable="YES"/>
                         <viewLayoutGuide key="safeArea" id="SVf-3j-AP4"/>
                         <color key="backgroundColor" systemColor="systemBackgroundColor"/>
@@ -53,6 +70,7 @@
                     <connections>
                         <segue destination="mCU-1A-Cxc" kind="relationship" relationship="viewControllers" id="ecS-2j-Akn"/>
                         <segue destination="4WH-Cm-s4b" kind="relationship" relationship="viewControllers" id="LTT-e2-9SM"/>
+                        <segue destination="DTA-Yb-waA" kind="relationship" relationship="viewControllers" id="hNJ-xq-6Ki"/>
                     </connections>
                 </tabBarController>
                 <placeholder placeholderIdentifier="IBFirstResponder" id="QxA-iE-JeI" userLabel="First Responder" customClass="UIResponder" sceneMemberID="firstResponder"/>
@@ -61,6 +79,7 @@
         </scene>
     </scenes>
     <resources>
+        <image name="dollarsign" catalog="system" width="86" height="128"/>
         <image name="house" catalog="system" width="128" height="108"/>
         <image name="newspaper" catalog="system" width="128" height="115"/>
         <systemColor name="systemBackgroundColor">
