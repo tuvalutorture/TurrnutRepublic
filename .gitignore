@@ -5,3 +5,4 @@ TurrnutRepublic.xcodeproj/project.xcworkspace/xcuserdata
 *.db-wal
 secret
 id
+TurrnutRepublic/Server/turrnut.*
