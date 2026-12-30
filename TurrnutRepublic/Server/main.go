@@ -1,3 +1,11 @@
+// IMPORTANT NOTE: for testing purposes, all exchanges embed the *ID* into the URL for post requests operating on the user.
+// obviously, this is shit for security
+// it means anyone with anyone's id can do anything
+// that's kinda bad
+// so please remember once testing phase is over
+// to swap for some actual fucking auth
+// thanks, future self
+
 package main
 
 import (
@@ -32,19 +40,44 @@ type Transaction struct {
 	Timestamp int64 `json:"timestamp" db:"timestamp"` // UNIX timestamp
 }
 
-type Election struct {
-
+type PoliticalProfile struct { // a person's political profile. 
+	ID int64 `json:"id" db:"id"` // their id number
+	Party *string `json:"party" db:"party"` // their party
+	Rank string `json:"rank" db:"rank"` // the rank they CURRENTLY hold
 }
 
-type PoliticalProfile struct {
-	ID int64 `json:"id" db:"id"`
-	Party *string `json:"party" db:"party"`
+type Candidate struct { // candidates in an election.
+	ID int64 `json:"id" db:"id"` // the candidate's ID
+	Party string `json:"party" db:"party"` // party they're RUNNING FOR/AS (does not have to match their actual party)
+	RunningFor string `json:"running" db:"running"` // the position they're running for
+	Votes int64 `json:"votes" db:"votes"` // the amount of votes received
+	Election int64 `json:"election" db:"election"` // the election year (annual)
+}
 
+type Vote struct { // votes cast in an election.
+	CandidateID int64 `json:"candidate" db:"candidate"` // the id of the candidate voted for
+	Voter int64 `json:"voter" db:"voter"` // the id of the person who voted
+	Election int64 `json:"election" db:"election"` // the election voted in
 }
 
 type Collection struct {
 	ID int64 `json:"id" db:"id"` // whose collection timer. 
 	LastCollection int64 `json:"timestamp" db:"timestamp"` // when they last collected. if less than the time given, then 
+}
+
+type Item struct { // an item someone can buy/use
+	ItemID int64 `json:"item_id" db:"item_id"`
+	Name string `json:"name" db:"name"`
+	Description string `json:"desc" db:"desc"`
+	OnUse string `json:"on_use" db:"on_use"`
+	Value float64 `json:"value" db:"value"`
+	Buyable int64 `json:"buyable" db:"buyable"` // could be a bool but sqlite dont have those so
+}
+
+type Inventory struct { // somebody's inventory.
+	ItemID int64 `json:"item_id" db:"item_id"`
+	OwnerID int64 `json:"owner_id" db:"owner_id"`
+	Quantity int64 `json:"quantity" db:"quantity"`
 }
 
 var db *sqlx.DB
@@ -85,8 +118,6 @@ func sendBalance(sender *User, recipient *User, amount float64, senderPays bool,
 
 	var calculatedFee = 0.0
 	var fee *float64 = nil
-
-	db.Begin()
 
 	if taxed {
 		calculatedFee = amount * 0.025
@@ -163,9 +194,23 @@ func sendBalance(sender *User, recipient *User, amount float64, senderPays bool,
 		return -1, err
 	}
 
-	log.Print("a transaction WAS made")
-
 	return id, nil
+}
+
+func getInventory(itemID int64, userID int64) (*Item, error) {
+	return nil, nil
+}
+
+func getUserId(req *http.Request) (int64, error) {
+	return strconv.ParseInt(req.URL.Query().Get("id"), 10, 0)
+}
+
+func itemBuyHandler(w http.ResponseWriter, r *http.Request) {
+
+}
+
+func itemUseHandler(w http.ResponseWriter, r *http.Request) {
+
 }
 
 func userGetHandler(w http.ResponseWriter, r *http.Request) {
@@ -175,9 +220,7 @@ func userGetHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	idstr := r.URL.Query().Get("id")
-
-	ID, err := strconv.ParseInt(idstr, 10, 0)
+	ID, err := getUserId(r)
 	if err != nil {
 		http.Error(w, "Bad request", http.StatusBadRequest)
 		return
@@ -202,16 +245,16 @@ func payUserHandler(w http.ResponseWriter, r *http.Request) {
 
 	var payment struct {
 		Amount float64 `json:"amount"`
-		SenderID int64 `json:"sender_id"`
 		ReceiverID int64 `json:"receiver_id"`
 	}
 
-	if err := json.NewDecoder(r.Body).Decode(&payment); err != nil {
+	senderId, err := getUserId(r)
+	if err != nil || json.NewDecoder(r.Body).Decode(&payment) != nil {
 		http.Error(w, "Bad request", http.StatusBadRequest)
 		return
 	}
 
-	sender, err := getUserByID(payment.SenderID)
+	sender, err := getUserByID(senderId)
 	if err != nil {
 		http.Error(w, "Sender not found", http.StatusNotFound)
 		return
@@ -253,9 +296,7 @@ func balanceHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var idString string = r.URL.Query().Get("id")
-	id, err := strconv.ParseInt(idString, 10, 0)
-
+	id, err := getUserId(r)
 	if err != nil {
 		http.Error(w, "Bad request", http.StatusBadRequest)
 		return
@@ -314,9 +355,7 @@ func collectHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var idString string = r.URL.Query().Get("id")
-	id, err := strconv.ParseInt(idString, 10, 0)
-
+	id, err := getUserId(r)
 	if err != nil {
 		http.Error(w, "Bad request", http.StatusBadRequest)
 		return
@@ -417,6 +456,32 @@ func main() {
 			amount REAL NOT NULL,
 			fee REAL NULL,
 			timestamp INTEGER NOT NULL
+		);
+	`); err != nil {
+		log.Fatal(err)
+	}
+
+	if _, err = db.Exec(`
+		CREATE TABLE IF NOT EXISTS items (
+			item_id INTEGER PRIMARY KEY,
+			name TEXT NOT NULL DEFAULT "item",
+			desc TEXT NOT NULL DEFAULT "description",
+			on_use TEXT NOT NULL DEFAULT "you used item.",
+			value REAL NOT NULL DEFAULT 0.0,
+			buyable INTEGER NOT NULL CHECK (can_be_bought IN (0, 1))
+		);
+	`); err != nil {
+		log.Fatal(err)
+	}
+
+	if _, err = db.Exec(`
+		CREATE TABLE IF NOT EXISTS inventories (
+			item_id INTEGER NOT NULL,
+			user_id INTEGER NOT NULL,
+			quantity INTEGER NOT NULL DEFAULT 1,
+			PRIMARY KEY (item_id, user_id)
+			FOREIGN KEY (item_id) REFERENCES items(item_id) ON DELETE RESTRICT,
+			FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
 		);
 	`); err != nil {
 		log.Fatal(err)
