@@ -28,7 +28,6 @@ type User struct {
 	Username string `json:"username" db:"username"`
 	Balance float64 `json:"balance" db:"balance"`
 	Pronouns *string `json:"pronouns" db:"pronouns"`
-	DiscordID *string `json:"discord_id" db:"discord_id"`
 }
 
 type Transaction struct {
@@ -80,6 +79,14 @@ type Inventory struct { // somebody's inventory.
 	Quantity int64 `json:"quantity" db:"quantity"`
 }
 
+type DiscordConnection struct {
+	UserID int64 `json:"user_id" db:"user_id"`
+	DiscordID string `json:"discord_id" db:"discord_id"`
+	AccessToken string `json:"-" db:"access_token"`
+	RefreshToken string `json:"-" db:"refresh_token"` 
+	Expiry int64 `json:"-" db:"expires_in"`
+}
+
 var db *sqlx.DB
 
 func getUserByID(id int64) (*User, error) {
@@ -87,9 +94,6 @@ func getUserByID(id int64) (*User, error) {
 
 	err := db.Get(&user, "SELECT * FROM users WHERE id = ?", id)
 	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, errors.New("user not found")
-		}
 		log.Print(err)
 		return nil, err
 	}
@@ -107,13 +111,16 @@ func writeTransaction(transaction *Transaction) (int64, error) {
 	return id, err
 }
 
-func sendBalance(sender *User, recipient *User, amount float64, senderPays bool, taxed bool) (int64, error) {
+// big fuckin function. sends the specified amount from one user to the other, seeing who pays, if it's taxed, and running any extra code (once the transaction is locked) that may need running.
+func (sender *User) sendBalance(recipient *User, amount float64, senderPays bool, taxed bool, check func () error) (int64, error) {
 	var transaction Transaction
 
 	if sender == nil || recipient == nil {
 		return -1, errors.New("Missing user.")
 	} else if sender.ID == recipient.ID {
 		return -1, errors.New("Cannot pay yourself!")
+	} else if math.IsNaN(amount) || math.IsInf(amount, 0) {
+		return -1, errors.New("That isn't even a number, mate!")
 	}
 
 	var calculatedFee = 0.0
@@ -145,10 +152,21 @@ func sendBalance(sender *User, recipient *User, amount float64, senderPays bool,
 		return -1, err;
 	}
 	
+	if err = check(); err != nil {
+		db.Exec("ROLLBACK;")
+		return -1, err
+	}
+
+	var balance float64
+	if err = db.QueryRow("SELECT balance FROM users WHERE id = ?", sender.ID).Scan(&balance); err != nil {
+		db.Exec("ROLLBACK;")
+		return -1, err
+	}
+
 	if amount <= 0.0 && sender.ID != math.MaxInt32 { // the feds can forcibly yoink
 		db.Exec("ROLLBACK;")
 		return -1, errors.New("Cannot pay someone a negative amount!")	
-	} else if sender.Balance < taken && sender.ID != math.MaxInt32 { // the fed can be in debt
+	} else if balance < taken && sender.ID != math.MaxInt32 { // the fed can be in debt
 		db.Exec("ROLLBACK;")
 		return -1, errors.New("Insufficient funds.")
 	} 
@@ -197,8 +215,16 @@ func sendBalance(sender *User, recipient *User, amount float64, senderPays bool,
 	return id, nil
 }
 
-func getInventory(itemID int64, userID int64) (*Item, error) {
-	return nil, nil
+func getItemFromId(itemID int64) (*Item, error) {
+	var item *Item = nil
+	err := db.Get(item, "SELECT * FROM items WHERE item_id = ?", itemID)
+	return item, err
+}
+
+func getQuantityOfItem(itemID int64, userID int64) (int64, error) {
+	var quant int64 = 0
+	err := db.QueryRow("SELECT quantity FROM inventories WHERE user_id = ? AND item_id = ?", userID, itemID).Scan(&quant)
+	return quant, err
 }
 
 func getUserId(req *http.Request) (int64, error) {
@@ -210,7 +236,90 @@ func itemBuyHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func itemUseHandler(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	if r.Method != http.MethodGet {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
 
+	var userID int64
+	var err error
+
+	if userID, err = getUserId(r); err != nil {
+		http.Error(w, "Bad request", http.StatusBadRequest)
+		return
+	}
+
+	if _, err := getUserByID(userID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			http.Error(w, "User does not exist", http.StatusNotFound)
+		} else {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+		}
+		return
+	}
+
+	var use struct {
+		ItemID int64 `json:"item_id"`
+		Quantity int64 `json:"quantity"`
+	}
+
+	if err = json.NewDecoder(r.Body).Decode(&use); err != nil {
+		http.Error(w, "Bad request", http.StatusBadRequest)
+		return
+	}
+
+	if _, err = db.Exec("BEGIN IMMEDIATE;"); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	die := func (e error) {
+		http.Error(w, e.Error(), http.StatusInternalServerError)
+		db.Exec("ROLLBACK;")
+	} 	
+
+	var quantity int64
+	if quantity, err = getQuantityOfItem(use.ItemID, userID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			http.Error(w, "User does not have any of the item.", http.StatusNotFound)
+			db.Exec("ROLLBACK;")
+		} else {
+			die(err)
+		}
+		return
+	}
+
+	if quantity < use.Quantity {
+		http.Error(w, "Insufficient amount of items!", http.StatusBadRequest)
+		db.Exec("ROLLBACK;")
+		return
+	}
+
+	if _, err = db.Exec("UPDATE inventories SET quantity = quantity - ? WHERE user_id = ? AND item_id = ?;", use.Quantity, userID, use.ItemID); err != nil {
+		die(err)
+		return
+	}
+
+	if _, err = db.Exec("COMMIT;"); err != nil {
+		die(err)
+		return
+	}
+
+	itemUsed, err := getItemFromId(use.ItemID)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	var used struct {
+		Result string `json:"result"`
+	}
+
+	used.Result = itemUsed.OnUse
+
+	w.WriteHeader(http.StatusOK)
+	json.NewEncoder(w).Encode(used)
 }
 
 func userGetHandler(w http.ResponseWriter, r *http.Request) {
@@ -269,7 +378,7 @@ func payUserHandler(w http.ResponseWriter, r *http.Request) {
 
 	var taxed bool = payment.ReceiverID != math.MaxInt32
 
-	transaction, err := sendBalance(sender, receiver, payment.Amount, true, taxed)
+	transaction, err := sender.sendBalance(receiver, payment.Amount, true, taxed, func () error {return nil})
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -314,7 +423,7 @@ func balanceHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.WriteHeader(http.StatusOK)
-	json.NewEncoder(w).Encode(&balance.Coins)
+	json.NewEncoder(w).Encode(balance)
 }
 
 func testingMakeNewUser(w http.ResponseWriter, r *http.Request) {
@@ -331,10 +440,10 @@ func testingMakeNewUser(w http.ResponseWriter, r *http.Request) {
 	}
 
 	err = db.QueryRow(`
-		INSERT INTO users (username, balance, pronouns, discord_id)
-		VALUES (?, ?, ?, ?)
+		INSERT INTO users (username, balance, pronouns)
+		VALUES (?, ?, ?)
 		RETURNING id
-	`, user.Username, user.Balance, user.Pronouns, user.DiscordID).Scan(&user.ID)
+	`, user.Username, user.Balance, user.Pronouns).Scan(&user.ID)
 
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -362,7 +471,6 @@ func collectHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	recipient, err := getUserByID(id);
-
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -371,44 +479,49 @@ func collectHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var collect Collection
-	err = db.Get(&collect, "SELECT * FROM collections WHERE id = ?", id)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	} else if err != nil { // there just aint no row with it
-		collect.ID = id
-		collect.LastCollection = 0
-		log.Printf("User %d has never collected before.\n", id)
-	}
-
-	if (collect.LastCollection + (10 * 60)) > time.Now().Unix() { // if it's been less than 10 minutes since their last collection
-		theTimeRemaining := time.Unix(collect.LastCollection + (10 * 60) - time.Now().Unix(), 0) 
-		log.Printf("User %d tried collecting turrcoins too early (has %d:%d to go).\n", id, theTimeRemaining.Minute(), theTimeRemaining.Second())
-		http.Error(w, "You can't collect yet!", http.StatusTooEarly)
-		return
-	}
-
-	collect.LastCollection = time.Now().Unix()
-
-	_, err = db.Exec(`
-		INSERT INTO collections (id, timestamp)
-		VALUES (?, ?)
-		ON CONFLICT (id)
-		DO UPDATE SET timestamp = EXCLUDED.timestamp;
-	`, collect.ID, collect.LastCollection)
-
 	sender, err := getUserByID(math.MaxInt32);
 	if sender == nil || err != nil { // something's wrong if the sentinel value'd one doesn't exist
 		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
+		return 
 	}
 
 	turrcoins := (rand.Float64() * 10) + 5
 
-	if _, err = sendBalance(sender, recipient, turrcoins, false, false); err != nil {
+	var collect Collection
+	var errorCode int = http.StatusInternalServerError
+	
+	check := func () error {
+		err = db.Get(&collect, "SELECT * FROM collections WHERE id = ?", id)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		} else if err != nil { // there just aint no row with it
+			collect.ID = id
+			collect.LastCollection = 0
+			log.Printf("User %d has never collected before.\n", id)
+		}
+
+		if (collect.LastCollection + (10 * 60)) > time.Now().Unix() { // if it's been less than 10 minutes since their last collection
+			theTimeRemaining := time.Unix(collect.LastCollection + (10 * 60) - time.Now().Unix(), 0) 
+			log.Printf("User %d tried collecting turrcoins too early (has %d:%d to go).\n", id, theTimeRemaining.Minute(), theTimeRemaining.Second())
+			errorCode = http.StatusTooEarly
+			return errors.New("You can't collect yet!",)
+		}
+
+		collect.LastCollection = time.Now().Unix()
+
+		_, err = db.Exec(`
+			INSERT INTO collections (id, timestamp)
+			VALUES (?, ?)
+			ON CONFLICT (id)
+			DO UPDATE SET timestamp = EXCLUDED.timestamp;
+		`, collect.ID, collect.LastCollection)
+
+		return nil
+	}
+
+	if _, err = sender.sendBalance(recipient, turrcoins, false, false, check); err != nil {
 		log.Print(err)
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, err.Error(), errorCode)
 		return
 	}
 
@@ -441,8 +554,7 @@ func main() {
 			id INTEGER PRIMARY KEY,
 			username TEXT NOT NULL,
 			balance REAL NOT NULL DEFAULT 0.0,
-			pronouns TEXT NULL,
-			discord_id TEXT NULL UNIQUE
+			pronouns TEXT NULL
 		);
 	`); err != nil {
 		log.Fatal(err)
@@ -468,7 +580,7 @@ func main() {
 			desc TEXT NOT NULL DEFAULT "description",
 			on_use TEXT NOT NULL DEFAULT "you used item.",
 			value REAL NOT NULL DEFAULT 0.0,
-			buyable INTEGER NOT NULL CHECK (can_be_bought IN (0, 1))
+			buyable INTEGER NOT NULL DEFAULT 1 CHECK (buyable IN (0, 1))
 		);
 	`); err != nil {
 		log.Fatal(err)
@@ -478,10 +590,10 @@ func main() {
 		CREATE TABLE IF NOT EXISTS inventories (
 			item_id INTEGER NOT NULL,
 			user_id INTEGER NOT NULL,
-			quantity INTEGER NOT NULL DEFAULT 1,
-			PRIMARY KEY (item_id, user_id)
+			quantity INTEGER NOT NULL DEFAULT 1 CHECK (quantity >= 0),
+			PRIMARY KEY (item_id, user_id),
 			FOREIGN KEY (item_id) REFERENCES items(item_id) ON DELETE RESTRICT,
-			FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
+			FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 		);
 	`); err != nil {
 		log.Fatal(err)
