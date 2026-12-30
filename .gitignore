@@ -1,2 +1,7 @@
 TurrnutRepublic.xcodeproj/xcuserdata
 TurrnutRepublic.xcodeproj/project.xcworkspace/xcuserdata
+*.db
+*.db-shm
+*.db-wal
+secret
+id

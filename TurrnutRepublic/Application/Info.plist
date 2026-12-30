@@ -4,8 +4,8 @@
 <dict>
 	<key>AppURL</key>
 	<string>http://localhost:8080</string>
-	<key>UserID</key>
-	<integer>123</integer>
+	<key>TestID</key>
+	<integer>2147483647</integer>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
