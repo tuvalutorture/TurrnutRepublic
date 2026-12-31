@@ -23,6 +23,10 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+var itemHandlers = map[string]func() string { // special shit like coal might have its own handler. add it here
+
+}
+
 type User struct {
 	ID int64 `json:"id" db:"id"`
 	Username string `json:"username" db:"username"`
@@ -112,15 +116,15 @@ func writeTransaction(transaction *Transaction) (int64, error) {
 }
 
 // big fuckin function. sends the specified amount from one user to the other, seeing who pays, if it's taxed, and running any extra code (once the transaction is locked) that may need running.
-func (sender *User) sendBalance(recipient *User, amount float64, senderPays bool, taxed bool, check func () error) (int64, error) {
+func (sender *User) sendBalance(recipient *User, amount float64, senderPays bool, taxed bool, check func () (error, int)) (int64, error, int) {
 	var transaction Transaction
 
 	if sender == nil || recipient == nil {
-		return -1, errors.New("Missing user.")
+		return -1, errors.New("Missing user."), http.StatusNotFound
 	} else if sender.ID == recipient.ID {
-		return -1, errors.New("Cannot pay yourself!")
+		return -1, errors.New("Cannot pay yourself!"), http.StatusBadRequest
 	} else if math.IsNaN(amount) || math.IsInf(amount, 0) {
-		return -1, errors.New("That isn't even a number, mate!")
+		return -1, errors.New("That isn't even a number, mate!"), http.StatusBadRequest
 	}
 
 	var calculatedFee = 0.0
@@ -149,26 +153,24 @@ func (sender *User) sendBalance(recipient *User, amount float64, senderPays bool
 	var err error
 
 	if _, err = db.Exec("BEGIN IMMEDIATE;"); err != nil {
-		return -1, err;
+		return -1, err, http.StatusInternalServerError;
 	}
 	
-	if err = check(); err != nil {
-		db.Exec("ROLLBACK;")
-		return -1, err
+	defer db.Exec("ROLLBACK;") // i forgot defer existed ngl
+	
+	if err, code := check(); err != nil {
+		return -1, err, code
 	}
 
 	var balance float64
 	if err = db.QueryRow("SELECT balance FROM users WHERE id = ?", sender.ID).Scan(&balance); err != nil {
-		db.Exec("ROLLBACK;")
-		return -1, err
+		return -1, err, http.StatusInternalServerError
 	}
 
 	if amount <= 0.0 && sender.ID != math.MaxInt32 { // the feds can forcibly yoink
-		db.Exec("ROLLBACK;")
-		return -1, errors.New("Cannot pay someone a negative amount!")	
+		return -1, errors.New("Cannot pay someone a negative amount!"), http.StatusBadRequest
 	} else if balance < taken && sender.ID != math.MaxInt32 { // the fed can be in debt
-		db.Exec("ROLLBACK;")
-		return -1, errors.New("Insufficient funds.")
+		return -1, errors.New("Insufficient funds."), http.StatusBadRequest
 	} 
 
 	if _, err = db.Exec(`
@@ -176,8 +178,7 @@ func (sender *User) sendBalance(recipient *User, amount float64, senderPays bool
 		SET balance = balance + ?
 		WHERE id = ?;
 	`, given, transaction.ReceiverID); err != nil {
-		db.Exec("ROLLBACK;")
-		return -1, err
+		return -1, err, http.StatusInternalServerError
 	}
 
 	if _, err = db.Exec(`
@@ -185,8 +186,7 @@ func (sender *User) sendBalance(recipient *User, amount float64, senderPays bool
 		SET balance = balance - ?
 		WHERE id = ?;
 	`, taken, transaction.SenderID); err != nil {
-		db.Exec("ROLLBACK;")
-		return -1, err
+		return -1, err, http.StatusInternalServerError
 	}
 
 	if taxed {
@@ -195,30 +195,27 @@ func (sender *User) sendBalance(recipient *User, amount float64, senderPays bool
 			SET balance = balance + ?
 			WHERE id = ?;
 		`, transaction.Fee, math.MaxInt32); err != nil {
-			db.Exec("ROLLBACK;")
-			return -1, err;
+			return -1, err, http.StatusInternalServerError
 		} 
 	}
 
 	var id int64
 
 	if id, err = writeTransaction(&transaction); err != nil {
-		db.Exec("ROLLBACK;")
-		return -1, err
+		return -1, err, http.StatusInternalServerError
 	}
 
 	if _, err = db.Exec("COMMIT;"); err != nil {
-		db.Exec("ROLLBACK;")
-		return -1, err
+		return -1, err, http.StatusInternalServerError
 	}
 
-	return id, nil
+	return id, nil, http.StatusOK
 }
 
 func getItemFromId(itemID int64) (*Item, error) {
-	var item *Item = nil
-	err := db.Get(item, "SELECT * FROM items WHERE item_id = ?", itemID)
-	return item, err
+	var item Item
+	err := db.Get(&item, "SELECT * FROM items WHERE item_id = ?", itemID)
+	return &item, err
 }
 
 func getQuantityOfItem(itemID int64, userID int64) (int64, error) {
@@ -231,13 +228,97 @@ func getUserId(req *http.Request) (int64, error) {
 	return strconv.ParseInt(req.URL.Query().Get("id"), 10, 0)
 }
 
+// returns json giving the amount of items bought, or an error
 func itemBuyHandler(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
 
+	var userID int64
+	var err error
+	var user *User
+
+	if userID, err = getUserId(r); err != nil {
+		http.Error(w, "Bad request", http.StatusBadRequest)
+		return
+	}
+
+	if user, err = getUserByID(userID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			http.Error(w, "User does not exist", http.StatusNotFound)
+		} else {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+		}
+		return
+	}
+
+	var buying struct {
+		ItemID int64 `json:"item_id"`
+		Quantity int64 `json:"quantity"`
+	}
+
+	if err = json.NewDecoder(r.Body).Decode(&buying); err != nil {
+		http.Error(w, "Bad request", http.StatusBadRequest)
+		return
+	}
+
+	if buying.Quantity < 1 {
+		http.Error(w, "You can't buy nothing!", http.StatusBadRequest)
+		return
+	}
+
+	var item *Item = nil
+
+	if item, err = getItemFromId(buying.ItemID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			http.Error(w, "Item does not exist", http.StatusNotFound)
+		} else {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+		}
+		return
+	}
+
+	fed, err := getUserByID(math.MaxInt32);
+	if err != nil { 
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return 
+	}
+
+	var balance float64
+
+	var buyFunc = func () (error, int) {
+		if err := db.QueryRow("SELECT balance FROM users WHERE id = ?", userID).Scan(&balance); err != nil {
+			return err, http.StatusInternalServerError
+		}
+
+		if balance < item.Value * float64(buying.Quantity) {
+			return errors.New("You don't have the funds for that!"), http.StatusBadRequest
+		}
+
+		_, err := db.Exec(`
+			INSERT INTO inventories (quantity, user_id, item_id)
+			VALUES (?, ?, ?)
+			ON CONFLICT (user_id, item_id)
+			DO UPDATE SET quantity = quantity + excluded.quantity;
+		`, buying.Quantity, userID, buying.ItemID); 
+
+		return err, http.StatusInternalServerError
+	}
+
+	if _, err, errorCode := user.sendBalance(fed, item.Value * float64(buying.Quantity), false, false, buyFunc); err != nil {
+		http.Error(w, err.Error(), errorCode)
+		return
+	}
+
+	w.WriteHeader(http.StatusOK)
 }
 
+// returns json giving the description of the item used (i.e. doing thing with coal or whatever). may add special use items later
 func itemUseHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
-	if r.Method != http.MethodGet {
+	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
@@ -269,40 +350,49 @@ func itemUseHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if _, err = getItemFromId(use.ItemID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			http.Error(w, "Item does not exist", http.StatusNotFound)
+		} else {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+		}
+		return
+	}
+
 	if _, err = db.Exec("BEGIN IMMEDIATE;"); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 
-	die := func (e error) {
-		http.Error(w, e.Error(), http.StatusInternalServerError)
-		db.Exec("ROLLBACK;")
-	} 	
+	defer db.Exec("ROLLBACK;")
 
 	var quantity int64
 	if quantity, err = getQuantityOfItem(use.ItemID, userID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			http.Error(w, "User does not have any of the item.", http.StatusNotFound)
-			db.Exec("ROLLBACK;")
 		} else {
-			die(err)
+			http.Error(w, err.Error(), http.StatusInternalServerError)
 		}
 		return
 	}
 
 	if quantity < use.Quantity {
 		http.Error(w, "Insufficient amount of items!", http.StatusBadRequest)
-		db.Exec("ROLLBACK;")
+		return
+	}
+
+	if use.Quantity < 1 {
+		http.Error(w, "You can't use nothing!", http.StatusBadRequest)
 		return
 	}
 
 	if _, err = db.Exec("UPDATE inventories SET quantity = quantity - ? WHERE user_id = ? AND item_id = ?;", use.Quantity, userID, use.ItemID); err != nil {
-		die(err)
+		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 
 	if _, err = db.Exec("COMMIT;"); err != nil {
-		die(err)
+		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 
@@ -316,12 +406,17 @@ func itemUseHandler(w http.ResponseWriter, r *http.Request) {
 		Result string `json:"result"`
 	}
 
-	used.Result = itemUsed.OnUse
+	if res, exists := itemHandlers[itemUsed.Name]; exists {
+		used.Result = res()
+	} else {
+		used.Result = itemUsed.OnUse
+	}
 
 	w.WriteHeader(http.StatusOK)
 	json.NewEncoder(w).Encode(used)
 }
 
+// returns json with the basic info of a user
 func userGetHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	if r.Method != http.MethodGet {
@@ -345,6 +440,7 @@ func userGetHandler(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(&user)
 }
 
+// returns simple success string
 func payUserHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	if r.Method != http.MethodPost { 
@@ -378,9 +474,9 @@ func payUserHandler(w http.ResponseWriter, r *http.Request) {
 
 	var taxed bool = payment.ReceiverID != math.MaxInt32
 
-	transaction, err := sender.sendBalance(receiver, payment.Amount, true, taxed, func () error {return nil})
+	transaction, err, errorCode := sender.sendBalance(receiver, payment.Amount, true, taxed, func () (error, int) {return nil, http.StatusOK})
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, err.Error(), errorCode)
 		return
 	}
 
@@ -398,6 +494,7 @@ func payUserHandler(w http.ResponseWriter, r *http.Request) {
 	w.Write([]byte("Payment successful"))
 }
 
+// return json with balance: [the balance]
 func balanceHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	if r.Method != http.MethodGet {
@@ -426,6 +523,7 @@ func balanceHandler(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(balance)
 }
 
+// don't let this slip into prod
 func testingMakeNewUser(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -456,6 +554,7 @@ func testingMakeNewUser(w http.ResponseWriter, r *http.Request) {
 	w.Write([]byte("Successfully spawned user."))
 }
 
+// returns json containing the amount of coins given
 func collectHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 
@@ -472,12 +571,13 @@ func collectHandler(w http.ResponseWriter, r *http.Request) {
 
 	recipient, err := getUserByID(id);
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		if errors.Is(err, sql.ErrNoRows) {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+		} else {
+			http.Error(w, "User not found", http.StatusNotFound)
+		}
 		return
-	} else if recipient == nil {
-		http.Error(w, "User not found", http.StatusNotFound)
-		return
-	}
+	} 
 
 	sender, err := getUserByID(math.MaxInt32);
 	if sender == nil || err != nil { // something's wrong if the sentinel value'd one doesn't exist
@@ -488,12 +588,11 @@ func collectHandler(w http.ResponseWriter, r *http.Request) {
 	turrcoins := (rand.Float64() * 10) + 5
 
 	var collect Collection
-	var errorCode int = http.StatusInternalServerError
-	
-	check := func () error {
+
+	check := func () (error, int) {
 		err = db.Get(&collect, "SELECT * FROM collections WHERE id = ?", id)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return err
+			return err, http.StatusInternalServerError
 		} else if err != nil { // there just aint no row with it
 			collect.ID = id
 			collect.LastCollection = 0
@@ -503,8 +602,7 @@ func collectHandler(w http.ResponseWriter, r *http.Request) {
 		if (collect.LastCollection + (10 * 60)) > time.Now().Unix() { // if it's been less than 10 minutes since their last collection
 			theTimeRemaining := time.Unix(collect.LastCollection + (10 * 60) - time.Now().Unix(), 0) 
 			log.Printf("User %d tried collecting turrcoins too early (has %d:%d to go).\n", id, theTimeRemaining.Minute(), theTimeRemaining.Second())
-			errorCode = http.StatusTooEarly
-			return errors.New("You can't collect yet!",)
+			return errors.New("You can't collect yet!"), http.StatusTooEarly
 		}
 
 		collect.LastCollection = time.Now().Unix()
@@ -516,10 +614,10 @@ func collectHandler(w http.ResponseWriter, r *http.Request) {
 			DO UPDATE SET timestamp = EXCLUDED.timestamp;
 		`, collect.ID, collect.LastCollection)
 
-		return nil
+		return err, http.StatusInternalServerError
 	}
 
-	if _, err = sender.sendBalance(recipient, turrcoins, false, false, check); err != nil {
+	if _, err, errorCode := sender.sendBalance(recipient, turrcoins, false, false, check); err != nil {
 		log.Print(err)
 		http.Error(w, err.Error(), errorCode)
 		return
@@ -576,7 +674,7 @@ func main() {
 	if _, err = db.Exec(`
 		CREATE TABLE IF NOT EXISTS items (
 			item_id INTEGER PRIMARY KEY,
-			name TEXT NOT NULL DEFAULT "item",
+			name TEXT NOT NULL UNIQUE,
 			desc TEXT NOT NULL DEFAULT "description",
 			on_use TEXT NOT NULL DEFAULT "you used item.",
 			value REAL NOT NULL DEFAULT 0.0,
@@ -621,6 +719,8 @@ func main() {
 	mux.HandleFunc("/users", userGetHandler)
 	mux.HandleFunc("/spawn", testingMakeNewUser)
 	mux.HandleFunc("/collect", collectHandler)
+	mux.HandleFunc("/use", itemUseHandler)
+	mux.HandleFunc("/buy", itemBuyHandler)
 
 	log.Fatal(http.ListenAndServe(":8080", mux))
 }
